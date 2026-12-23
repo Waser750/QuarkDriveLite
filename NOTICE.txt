@@ -1,0 +1,11 @@
+Quark Drive Lite 0.6.0 V5 | Windows x64
+独立修改版，非夸克官方产品。2026-12-23 发布。
+源码和构建步骤见 https://github.com/Waser750/QuarkDriveLite/tree/v0.6.0-v5
+
+Copyright © 2026 xiaodianshiuwu 及项目贡献者。
+基于 https://github.com/laihanwen/quark-drive-lite 和 https://github.com/xiaodianshiuwu/quark-drive-lite
+修改涉及桌面 UI、主题和窗口布局、分享转存、上传下载、智能选路及磁链离线。
+应用主体按 AGPL-3.0-only 发布，详见 LICENSE。
+修改版 libquarkpan 0.4.0 来自 https://github.com/niuhuan/quarkpan-rs，保留 GPL-3.0-only。
+Qrypt 离线助手使用 https://github.com/yinzhenyu-su/qrypt 的公开驱动及清单核对补丁，保留 MIT 许可证。
+发布包内的 licenses 目录收录第三方许可和版权声明，原有许可分别适用。

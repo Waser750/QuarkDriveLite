@@ -1,0 +1,96 @@
+diff --git a/pkg/drivers/quark/offline.go b/pkg/drivers/quark/offline.go
+index 054f737..4030720 100644
+--- a/pkg/drivers/quark/offline.go
++++ b/pkg/drivers/quark/offline.go
+@@ -2,6 +2,7 @@ package quark
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -185,6 +186,55 @@ func (d *Driver) OfflineSourceKinds() []drive.OfflineSourceKind {
+ // token (the token lives only for this call) and returns the provider task id
+ // with its first observation.
+ func (d *Driver) CreateOfflineDownload(ctx context.Context, req drive.OfflineDownloadRequest) (drive.OfflineDownload, error) {
++	return d.CreateExact(ctx, req, "", nil)
++}
++
++var ErrChangedSelection = errors.New("offline selection changed")
++
++func Manifest(files []drive.OfflineFile) string {
++	data, _ := json.Marshal(files)
++	return fmt.Sprintf("%x", sha256.Sum256(data))
++}
++
++func previewFiles(files []offlineParseFile) []drive.OfflineFile {
++	out := make([]drive.OfflineFile, 0, len(files))
++	for _, f := range files {
++		name := quarkFileName(f)
++		full := strings.Join(f.FileDirs, "/")
++		if full != "" {
++			full += "/" + name
++		} else if f.Path != "" {
++			full = f.Path
++			if path.Base(full) != name {
++				full = strings.TrimSuffix(full, "/") + "/" + name
++			}
++		}
++		out = append(out, drive.OfflineFile{Index: f.FileNo, Name: name, Path: full, Size: jsonInt64(f.Size)})
++	}
++	return out
++}
++
++func exactNumbers(files []offlineParseFile, manifest string, selected []int) ([]int, error) {
++	if len(selected) == 0 || Manifest(previewFiles(files)) != manifest {
++		return nil, ErrChangedSelection
++	}
++	valid := map[int]bool{}
++	for _, f := range files {
++		if valid[f.FileNo] || f.FileNo < 0 {
++			return nil, ErrChangedSelection
++		}
++		valid[f.FileNo] = true
++	}
++	for _, n := range selected {
++		if !valid[n] {
++			return nil, ErrChangedSelection
++		}
++		delete(valid, n)
++	}
++	return selected, nil
++}
++
++func (d *Driver) CreateExact(ctx context.Context, req drive.OfflineDownloadRequest, manifest string, selected []int) (drive.OfflineDownload, error) {
+ 	parsed, err := d.parseOffline(ctx, req, req.Accelerated)
+ 	if err != nil {
+ 		return drive.OfflineDownload{}, err
+@@ -193,6 +243,12 @@ func (d *Driver) CreateOfflineDownload(ctx context.Context, req drive.OfflineDow
+ 		return drive.OfflineDownload{}, drive.NewOfflineError(drive.OfflineErrProviderUnavailable, "", "quark: resource parse did not finish")
+ 	}
+ 	files := selectQuarkFiles(parsed.Files, req.Selection)
++	if manifest != "" || selected != nil {
++		files, err = exactNumbers(parsed.Files, manifest, selected)
++		if err != nil {
++			return drive.OfflineDownload{}, err
++		}
++	}
+ 	dirFid, err := d.offlineStagingDir(ctx, req)
+ 	if err != nil {
+ 		return drive.OfflineDownload{}, err
+@@ -388,13 +444,7 @@ func (d *Driver) InspectOfflineDownload(ctx context.Context, req drive.OfflineDo
+ 		TotalSize:   jsonInt64(parsed.TotalSize),
+ 		InstantSave: parsed.ResourceInfo.DownloadTaskFinish == 1,
+ 	}
+-	for i, file := range parsed.Files {
+-		preview.Files = append(preview.Files, drive.OfflineFile{
+-			Index: i,
+-			Name:  quarkFileName(file),
+-			Size:  jsonInt64(file.Size),
+-		})
+-	}
++	preview.Files = previewFiles(parsed.Files)
+ 	return preview, nil
+ }
+ 

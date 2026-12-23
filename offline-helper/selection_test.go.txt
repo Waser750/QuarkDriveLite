@@ -1,0 +1,50 @@
+package quark
+
+import (
+	"context"
+	"github.com/yinzhenyu/qrypt/pkg/drive"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestLiteExactSubmit(t *testing.T) {
+	fake := &offlineTestServer{t: t, taskID: "task-88", notInstant: true, submitDirFid: "target"}
+	server := httptest.NewServer(fake.handler())
+	defer server.Close()
+	d := New("k=v", Options{BaseURL: server.URL, V2URL: server.URL})
+	ctx := context.Background()
+	req := drive.OfflineDownloadRequest{SourceKind: drive.OfflineSourceMagnet, Source: "magnet:?xt=urn:btih:abcdef", DestinationID: "target"}
+	preview, err := d.InspectOfflineDownload(ctx, req)
+	if err != nil || len(preview.Files) != 2 {
+		t.Fatal("preview", err)
+	}
+	if _, err = d.CreateExact(ctx, req, "outdated", []int{0}); err == nil || fake.submit != nil {
+		t.Fatal("stale request submitted")
+	}
+	task, err := d.CreateExact(ctx, req, Manifest(preview.Files), []int{0})
+	if err != nil || task.ID != "task-88" {
+		t.Fatal("submit", err)
+	}
+	selected, ok := fake.submit["selected_files"].([]any)
+	if !ok || len(selected) != 1 || selected[0] != float64(0) || fake.submit["pdir_fid"] != "target" || fake.submit["auto_select"] != false {
+		t.Fatal("unexpected selection or destination")
+	}
+}
+
+func TestLiteExact(t *testing.T) {
+	fs := []offlineParseFile{{FileNo: 15, FileDirs: []string{"abc"}, FileName: "1*.zip"}, {FileNo: 0, FileDirs: []string{"xyz"}, FileName: "1*.zip"}, {FileNo: 7, FileName: "[a]"}}
+	m := Manifest(previewFiles(fs))
+	got, e := exactNumbers(fs, m, []int{0, 7})
+	if e != nil || len(got) != 2 || got[0] != 0 || got[1] != 7 || previewFiles(fs)[1].Path != "xyz/1*.zip" {
+		t.Fatal("mismatch")
+	}
+	for _, ids := range [][]int{nil, {15, 15}, {1}, {-1}} {
+		if _, e := exactNumbers(fs, m, ids); e == nil {
+			t.Fatal("unsafe fallback")
+		}
+	}
+	fs[1].FileName = "changed"
+	if _, e := exactNumbers(fs, m, []int{0}); e == nil {
+		t.Fatal("stale preview")
+	}
+}

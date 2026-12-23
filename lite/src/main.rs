@@ -1,0 +1,442 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod launch;
+mod window_layout;
+use quark_core::{Core, Error, Result};
+use quark_transfer::TransferManager;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::Manager;
+
+struct Drive {
+    submitting: tokio::sync::Mutex<()>,
+    inbox: std::sync::Arc<launch::Inbox>,
+    core: Core,
+    queue: TransferManager,
+    closing: AtomicBool,
+    _lock: fs::File,
+}
+fn invalid(s: &str) -> Error {
+    Error::new("INVALID_ARG", s)
+}
+fn smart_preference(s: &Value) -> bool {
+    s["smartDirect"].as_bool().or_else(|| s["autoRoute"].as_bool()).unwrap_or(true)
+}
+
+#[test]
+fn preference_migration() {
+    assert!(smart_preference(&json!({})));
+    assert!(!smart_preference(&json!({"autoRoute":false})));
+    assert!(smart_preference(&json!({"autoRoute":false,"smartDirect":true})));
+    assert!(!smart_preference(&json!({"autoRoute":true,"smartDirect":false})));
+}
+
+fn prefs(c: &Core) -> Value {
+    let s = c.settings();
+    json!({"theme":s["theme"],"downloadDir":s["downloadDir"],"smartDirect":smart_preference(&s),"downloadSegments":s["downloadSegments"],"downloadConcurrency":s["downloadConcurrency"]})
+}
+fn apply_route(c: &Core) {
+    c.use_smart_direct(prefs(c)["smartDirect"] == true);
+}
+
+#[test]
+fn network_mode_survives_restart() {
+    let profile = std::env::temp_dir().join(format!("route-test-{}-{:?}",
+        std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&profile).unwrap();
+    {
+        let legacy = Core::open(&profile).unwrap();
+        legacy.set_settings(json!({"autoRoute":false})).unwrap();
+    }
+    for expected in [false, true, false] {
+        let core = Core::open(&profile).unwrap();
+        apply_route(&core);
+        assert_eq!(core.is_no_proxy(), expected);
+        assert_eq!(core.download_route(), Some(expected));
+        core.set_settings(json!({"smartDirect":!expected})).unwrap();
+        apply_route(&core);
+        assert_eq!(core.is_no_proxy(), !expected);
+        assert_eq!(core.download_route(), Some(!expected));
+        core.set_settings(json!({"theme":"dark"})).unwrap();
+    }
+    fs::remove_dir_all(profile).unwrap();
+}
+
+fn title_bar_theme(window: &tauri::WebviewWindow, mode: &Value) {
+    let theme = match mode.as_str() {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("light") => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    let _ = window.set_theme(theme);
+}
+fn tasks(q: &TransferManager) -> Value {
+    let mut v = q.snapshot();
+    if let Some(items) = v.as_array_mut() {
+        items.retain(|x| x["accountMatch"] == true);
+    }
+    v
+}
+async fn download(d: &Drive, p: &Value) -> Result<Value> {
+    let gen = d.core.session_generation();
+    if let Some(expected) = p["_expectedSessionGeneration"].as_u64() {
+        d.core.ensure_session(expected)?;
+    }
+    let picks = p["items"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or(invalid("请先选择文件"))?;
+    let mut todo = vec![(picks.clone(), Vec::<String>::new())];
+    let mut files = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    while let Some((items, dirs)) = todo.pop() {
+        d.core.ensure_session(gen)?;
+        for f in items {
+            let fid = f["fid"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(invalid("文件暂未就绪"))?
+                .to_owned();
+            if !visited.insert(fid.clone()) {
+                continue;
+            }
+            if visited.len() > 10000 || dirs.len() > 64 {
+                return Err(invalid("文件过多或层级过深，请分批下载"));
+            }
+            if f["dir"] == true {
+                let list = d
+                    .core
+                    .call(
+                        "fs.listAll",
+                        json!({"pdirFid":fid,"_expectedSessionGeneration":gen}),
+                    )
+                    .await?;
+                if list["truncated"] == true {
+                    return Err(invalid("目录过大，请分批下载"));
+                }
+                let mut next = dirs.clone();
+                next.push(f["name"].as_str().unwrap_or("文件夹").to_owned());
+                todo.push((
+                    list["list"]
+                        .as_array()
+                        .ok_or(invalid("目录读取失败"))?
+                        .clone(),
+                    next,
+                ));
+            } else {
+                files.push((f, dirs.clone()))
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(invalid("所选目录里没有文件"));
+    }
+    let vals = |key: &str| {
+        files
+            .iter()
+            .map(|(v, _)| v[key].clone())
+            .collect::<Vec<_>>()
+    };
+    d.queue.call("transfer.download",json!({"fids":vals("fid"),"names":vals("name"),"sizes":vals("size"),"relDirs":files.iter().map(|(_,dir)|dir).collect::<Vec<_>>(),"_expectedSessionGeneration":gen})).await
+}
+
+// Wait for this save only. Never replay a submission after an ambiguous response.
+async fn import_share(d: &Drive, p: Value) -> Result<Value> {
+    let _guard = d
+        .submitting
+        .try_lock()
+        .map_err(|_| invalid("正在保存，请稍候"))?;
+    let gen = p["_expectedSessionGeneration"]
+        .as_u64()
+        .ok_or(invalid("请重新打开分享"))?;
+    d.core.ensure_session(gen)?;
+    if d.closing.load(Ordering::Acquire)
+        || p["confirm"] != true
+        || p.get("saveAll").is_some()
+        || p["fidList"].as_array().is_none_or(Vec::is_empty)
+        || p["toPdirFid"].as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(invalid("请确认转存文件和目标文件夹"));
+    }
+    let saved = d.core.call("share.save", p).await?;
+    let mut ids = saved["savedFids"].clone();
+    if saved["done"] != true {
+        let task = saved["taskId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(invalid("未收到转存任务编号"))?;
+        let completion = d.core.call("fs.waitTask", json!({
+            "taskIds":[task],"timeout":45000,"interval":saved["tqGap"].as_u64().unwrap_or(500).clamp(500,3000),
+            "_expectedSessionGeneration":gen
+        })).await?;
+        let entry = completion["entries"]
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["taskId"] == task && e["done"] == true))
+            .ok_or(invalid("无法确认转存结果"))?;
+        let new_ids = &entry["raw"]["save_as"]["save_as_top_fids"];
+        if new_ids.is_array() {
+            ids = new_ids.clone();
+        }
+    }
+    d.core.ensure_session(gen)?;
+    Ok(json!({"done":true,"savedFids":ids}))
+}
+
+async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
+    let c = &d.core;
+    let q = &d.queue;
+    if d.closing.load(Ordering::Acquire) {
+        return Err(invalid("正在退出"));
+    }
+    match m {
+        "share.parse" | "share.detail" => c.call(m, p).await,
+        "share.token" => {
+            let gen = c.session_generation();
+            let mut info = c.call(m, p).await?;
+            c.ensure_session(gen)?;
+            info["generation"] = json!(gen);
+            Ok(info)
+        }
+        "share.save" => import_share(d, p).await,
+        "nextOpen" => {
+            let inbox = d.inbox.clone();
+            tokio::task::spawn_blocking(move || inbox.take())
+                .await
+                .map_err(|_| invalid("读取外部任务失败"))
+        }
+        "auth.status" | "auth.verify" | "auth.qrStart" | "auth.qrPoll" | "auth.qrCancel"
+        | "auth.getUserInfo" | "auth.quota" | "fs.list" | "fs.search" | "fs.mkdir"
+        | "fs.rename" | "fs.move" | "fs.copy" | "fs.remove" | "fs.info" | "recycle.list"
+        | "recycle.recover" | "fs.waitTask" | "offline.inspect" | "offline.history"
+        | "offline.forget" | "offline.status" => c.call(m, p).await,
+        "offline.save" => {
+            let _saving = d
+                .submitting
+                .try_lock()
+                .map_err(|_| invalid("请等待当前离线任务提交完成"))?;
+            if d.closing.load(Ordering::Acquire)
+                || p["manifest"].as_str().is_none_or(|s| s.len() != 64)
+                || p["selected"]
+                    .as_array()
+                    .is_none_or(|v| v.is_empty() || v.len() > 10000)
+                || p["dirPath"]
+                    .as_array()
+                    .and_then(|v| v.last())
+                    .is_none_or(|v| v["fid"] != p["folder"])
+            {
+                return Err(invalid("请重新选择文件和保存位置"));
+            }
+            c.call(m, p).await
+        }
+        "auth.logout" => {
+            let _saving = d.submitting.lock().await;
+            q.pause_all().await?;
+            q.flush_pending().await?;
+            c.call(m, json!({})).await
+        }
+        "prefs" => Ok(prefs(c)),
+        "settings" => {
+            let before = prefs(c);
+            c.call("settings.set",json!({"theme":p["theme"],"downloadSegments":p["downloadSegments"],"smartDirect":p["smartDirect"],"downloadConcurrency":p["downloadConcurrency"].as_u64().unwrap_or(2).clamp(1,5)})).await?;
+            if before["smartDirect"] != prefs(c)["smartDirect"] {
+                apply_route(c);
+                q.notify_network_changed()
+            }
+            Ok(prefs(c))
+        }
+        "pickDir" => {
+            let dir = rfd::AsyncFileDialog::new()
+                .set_title("选择下载位置")
+                .pick_folder()
+                .await;
+            if let Some(dir) = dir {
+                c.call("settings.set", json!({"downloadDir":dir.path()}))
+                    .await?;
+            }
+            Ok(prefs(c))
+        }
+        "openDir" => {
+            let path = if let Some(id) = p["id"].as_str() {
+                let all = tasks(q);
+                let item = all
+                    .as_array()
+                    .and_then(|v| v.iter().find(|x| x["id"] == id))
+                    .ok_or(invalid("任务已移除"))?;
+                item["localPath"]
+                    .as_str()
+                    .and_then(|x| std::path::Path::new(x).parent())
+                    .map(PathBuf::from)
+                    .ok_or(invalid("找不到所在目录"))?
+            } else {
+                PathBuf::from(prefs(c)["downloadDir"].as_str().unwrap_or(""))
+            };
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(invalid("目录不存在"));
+            }
+            std::process::Command::new("explorer.exe")
+                .arg(path)
+                .spawn()
+                .map_err(|_| invalid("无法打开目录"))?;
+            Ok(Value::Null)
+        }
+        "upload" => {
+            let gen = c.session_generation();
+            let pick = rfd::AsyncFileDialog::new();
+            let files = if p["folder"] == true {
+                pick.pick_folder().await.map(|x| vec![x])
+            } else {
+                pick.pick_files().await
+            };
+            let Some(files) = files else {
+                return Ok(Value::Null);
+            };
+            q.call("transfer.upload",json!({"localPaths":files.iter().map(|f|f.path()).collect::<Vec<_>>(),"pdirFid":p["pdirFid"],"_expectedSessionGeneration":gen})).await
+        }
+        "download" => download(d, &p).await,
+        "tasks" => Ok(tasks(q)),
+        "transfer.pause" | "transfer.cancel" | "transfer.resume" | "transfer.retry"
+        | "transfer.clear" => {
+            if !tasks(q)
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x["id"] == p["id"]))
+            {
+                return Err(invalid("找不到当前账号的任务"));
+            }
+            if m == "transfer.clear" {
+                q.call(m, json!({"ids":[p["id"]]})).await
+            } else {
+                q.call(m, json!({"id":p["id"]})).await
+            }
+        }
+        _ => Err(invalid("未知操作")),
+    }
+}
+
+#[tauri::command]
+async fn drive(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Drive>,
+    method: String,
+    params: Value,
+) -> std::result::Result<Value, Value> {
+    let result = dispatch(&state, &method, params).await.map_err(|e| {
+        let msg = if e.message.contains("://") || e.message.len() > 320 {
+            "请求失败，请稍后重试"
+        } else {
+            &e.message
+        };
+        json!({"code":e.code,"message":msg})
+    })?;
+    if method == "settings" {
+        title_bar_theme(&window, &result["theme"]);
+    }
+    Ok(result)
+}
+
+fn main() {
+    let inbox = std::sync::Arc::new(launch::Inbox::default());
+    inbox.push(
+        &std::env::args_os()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
+    let forwarded = inbox.clone();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(move |app, args, _| {
+            forwarded.push(&args);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .invoke_handler(tauri::generate_handler![drive])
+        .setup(move |app| {
+            let profile = app.path().app_local_data_dir()?.join("drive");
+            fs::create_dir_all(&profile)?;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(profile.join("run.lock"))?;
+            fs2::FileExt::try_lock_exclusive(&lock)?;
+            let core = Core::open(&profile).map_err(|e| std::io::Error::other(e.message))?;
+            if let Some(window) = app.get_webview_window("main") {
+                title_bar_theme(&window, &core.settings()["theme"]);
+            }
+            // Keep the minimal preset's other features off, including clipboard detection.
+            if core.settings()["shareLinksEnabled"] != true {
+                let updated = core
+                    .set_settings(json!({"shareLinksEnabled":true,"clipboardShareDetect":false}))
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                if updated["shareLinksEnabled"] != true {
+                    return Err(std::io::Error::other("无法启用分享转存").into());
+                }
+            }
+            apply_route(&core);
+            let queue = TransferManager::open(core.clone())
+                .map_err(|e| std::io::Error::other(e.message))?;
+            let refresh = core.clone();
+            tauri::async_runtime::spawn(async move {
+                let scheduler = quark_core::KeepaliveScheduler::new();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                    let _ = scheduler.tick(&refresh).await;
+                }
+            });
+            app.manage(Drive {
+                submitting: tokio::sync::Mutex::new(()),
+                inbox,
+                core,
+                queue,
+                closing: AtomicBool::new(false),
+                _lock: lock,
+            });
+            if let Some(window) = app.get_webview_window("main") {
+                let memory = window_layout::Memory::load(profile.join("window.json"));
+                memory.restore(&window);
+                app.manage(memory);
+                window.show()?;
+            }
+            Ok(())
+        })
+        .on_window_event(|win, event| {
+            if win.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
+                if let Some(memory) = win.try_state::<window_layout::Memory>() {
+                    memory.observe(win);
+                }
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let d = win.state::<Drive>();
+                if d.closing.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if let Some(memory) = win.try_state::<window_layout::Memory>() {
+                    memory.observe(win);
+                    if let Err(err) = memory.save() {
+                        eprintln!("窗口大小保存失败: {}", err.kind());
+                    }
+                }
+                let handle = win.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let d = handle.state::<Drive>();
+                    let _saving = d.submitting.lock().await;
+                    let _ = d.queue.pause_all().await;
+                    let _ = d.queue.flush_pending().await;
+                    handle.exit(0);
+                });
+            }
+        });
+    if let Err(e) = builder.run(tauri::generate_context!()) {
+        let _ = rfd::MessageDialog::new()
+            .set_title("Quark Drive Lite")
+            .set_description(format!("启动失败，请检查本地登录目录及 WebView2。\n{e}"))
+            .show();
+    }
+}
