@@ -2,6 +2,9 @@
 const $=id=>document.getElementById(id);
 const call=(method,params={})=>window.__TAURI__.core.invoke('drive',{method,params});
 const paths={
+ globe:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z',
+ direct:'M5 8h14l-4-4M19 16H5l4 4',
+ smart:'M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4Z',
  system:'M3 4h18v13H3zM8 21h8m-4-4v4',
  light:'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
  dark:'M20.8 14.1A9 9 0 0 1 9.9 3.2 9 9 0 1 0 20.8 14.1Z',
@@ -88,9 +91,23 @@ function actions(label,fn,cancel='取消',cls='primary'){
 function confirmOp(title,body,label,fn,danger=false){
  modal(title,el('p','',body));actions(label,fn,'取消',danger?'danger soft':'primary');
 }
-function line(a,b){const n=el('div','pair');n.append(typeof a==='string'?el('span','',a):a,typeof b==='string'?el('span','sub',b):b);return n}
-function select(options,value){
- const s=el('select');options.forEach((label,i)=>s.add(new Option(label,i)));s.value=value;return s;
+function line(a,b){
+ if(b instanceof HTMLSelectElement&&typeof a==='string')b.setAttribute('aria-label',a);
+ const n=el('div','pair');n.append(typeof a==='string'?el('span','',a):a,typeof b==='string'?el('span','sub',b):b);return n}
+function select(options,value,glyphs){
+ const s=el('select','pref-select');
+ const rich=glyphs&&'HTMLSelectedContentElement' in window&&CSS.supports('appearance','base-select');
+ if(rich){
+  const face=el('button');face.type='button';
+  face.append(el('selectedcontent'));s.append(face);
+ }
+ options.forEach((text,i)=>{
+  const opt=new Option(text,i);
+  if(rich)opt.prepend(icon(glyphs[i]));
+  s.add(opt);
+ });
+ s.value=value;
+ return s;
 }
 const home={fid:'0',name:'全部文件',dir:true}, views={files:'我的文件',transfers:'传输记录',trash:'回收站'};
 let account=null,prefs={},view='files',trail=[home],rows=[],chosen=new Set(),page=1,keyword='',sort='updated_at:desc',request=0,loginId=0;
@@ -164,12 +181,12 @@ function themePicker(){
 }
 function preferences(){
  const themes=themePicker();
- const route=select(['智能选路','跟随系统代理'],prefs.smartDirect===false?1:0);
+ const route=select(['智能选路','跟随系统代理'],prefs.smartDirect===false?1:0,['smart','system']);
  const routeTip=el('p','');
  route.onchange=()=>{routeTip.textContent=route.value==='0'?'分片下载比较网卡 IPv6、IPv4、系统解析和系统代理。可绕过 TUN，也可能消耗代理流量。必要时向阿里 DNS 查询下载域名，夸克可见出口 IP。':'网盘请求遵循系统代理和例外规则，下载可能消耗代理流量。'};
  route.onchange();
- const seg=select(['自动','1','2','3','4'],prefs.downloadSegments);
- const count=select(['1','2','3','4','5'],prefs.downloadConcurrency-1);
+ const seg=select(['自动','1 片','2 片','3 片','4 片'],prefs.downloadSegments);
+ const count=select(['1 个','2 个','3 个','4 个','5 个'],prefs.downloadConcurrency-1);
  const path=el('p','',prefs.downloadDir);
  modal('设置',line('外观',themes),line('下载位置',btn('更改',async()=>{const picked=await call('pickDir');prefs.downloadDir=picked.downloadDir;path.textContent=prefs.downloadDir},'text')),path,
   line('网络模式',route),routeTip,
