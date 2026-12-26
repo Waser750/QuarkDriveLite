@@ -132,6 +132,7 @@ async function enter(a){
  capacity();navigate('files');restoreCloud();sync();
 }
 async function signIn(reason=''){
+ DrivePreview.close();
  const id=++loginId;request++;account=null;locked=false;closeBox();
  cloud=[];jobs=[];samples.clear();rows=[];chosen.clear();trail=[home];keyword='';filter='all';$('query').value='';
  $('list').replaceChildren();$('quota').replaceChildren();$('shell').hidden=true;$('login').hidden=false;
@@ -242,6 +243,7 @@ function tools(){
  }
  toolbar.append(btn('已选 '+num,()=>all(false),'','close','取消选择'));
  if(trash){toolbar.append(btn('还原',()=>confirmOp('还原文件','将选中的 '+num+' 项还原到原位置？','还原',()=>mutate('recycle.recover',{recordIds:items.map(x=>x.recordId)})),'primary'));return}
+ if(num===1&&!items[0].dir)toolbar.append(btn('预览',()=>DrivePreview.open(items[0],rows),'soft'));
  toolbar.append(btn('下载',()=>download(items),'primary','down'),btn('移动',()=>destination(items,false)),btn('复制',()=>destination(items,true)));
  if(num===1)toolbar.append(btn('重命名',()=>naming(items[0])));
  toolbar.append(btn('删除',()=>confirmOp('移到回收站',num===1?'确定将「'+items[0].name+'」移到回收站？':'确定将选中的 '+num+' 项移到回收站？','移到回收站',()=>mutate('fs.remove',{fids:items.map(x=>x.fid)}),true),'danger','trash'));
@@ -259,7 +261,8 @@ function fileRows(data){
   const toggle=()=>{pick(i,!chosen.has(i));tools()};
   const check=checkbox(f.name,toggle);
   r.onclick=toggle;
-  const name=btn('',()=>!trash&&f.dir?folder(keyword?[home,f]:[...trail,f]):toggle(),'name','',f.name);
+  const open=()=>trash?toggle():f.dir?folder(keyword?[home,f]:[...trail,f]):DrivePreview.open(f,rows);
+  const name=btn('',open,'name','',f.dir||trash?f.name:'预览 · '+f.name);
   name.append(fileIcon(f),el('span','cut',f.name));
   r.append(check,name,el('span','sub',f.dir?'—':bytes(f.size)),el('span','sub',date(trash?f.deletedAt:f.updatedAt)));
   if(!trash)r.append(btn('',()=>download([f]),'quick','down','下载到 '+prefs.downloadDir));
@@ -383,6 +386,7 @@ async function download(items){
 }
 let pendingOpen=null,readingOpen=false;
 async function handleOpen(){
+ if(DrivePreview.active)return;
  if(!account||readingOpen||locked||$('box').open||$('shell').hidden)return;
  readingOpen=true;
  try{
@@ -596,7 +600,7 @@ async function sync(){
   const data=await call('tasks');if(id!==loginId)return;
   estimateDownloads(data);
   if(data.some(t=>t.status==='done'&&t.kind==='upload'&&jobs.some(old=>old.id===t.id&&old.status!=='done'))){
-   capacity();if(view==='files'&&!chosen.size&&!$('box').open)refresh();
+   capacity();if(view==='files'&&!chosen.size&&!DrivePreview.active&&!$('box').open)refresh();
   }
   const changed=JSON.stringify(jobs)!==JSON.stringify(data);jobs=data;
   if(changed&&view==='transfers')renderJobs();
@@ -618,6 +622,11 @@ $('box').oncancel=e=>{e.preventDefault();dismiss()};
 $('query').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){keyword=e.target.value.trim();page=1;refresh()}};
 $('query').oninput=e=>{if(!e.target.value&&keyword){keyword='';page=1;refresh()}};
 document.addEventListener('keydown',e=>{
+ if(DrivePreview.active){if(e.key==='F5')e.preventDefault();return}
+ if(view==='files'&&e.code==='Space'&&!e.repeat&&!e.ctrlKey&&!e.altKey&&chosen.size===1&&!$('box').open&&!e.target.closest('button,input,textarea,select')){
+  const file=rows[[...chosen][0]];
+  if(file&&!file.dir){e.preventDefault();DrivePreview.open(file,rows);return}
+ }
  if(e.key==='F5'){e.preventDefault();if(account&&!$('box').open)refresh()}
  if(!account||$('box').open||e.target.tagName==='INPUT')return;
  if(e.ctrlKey&&e.key==='f'&&view==='files'){e.preventDefault();$('query').focus()}

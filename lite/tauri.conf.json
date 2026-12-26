@@ -1,6 +1,6 @@
 {
   "productName": "Quark Drive Lite",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "identifier": "local.quark-drive-lite.pure",
   "build": {
     "frontendDist": "ui"
@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' http://preview.localhost blob:; worker-src 'self' blob:; font-src 'self' blob: data:; connect-src 'self' blob: ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
     }
   },
   "bundle": {

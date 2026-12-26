@@ -288,6 +288,7 @@ struct State {
     offline_grant: Option<offline::Grant>,
     active_coupon: Option<ActiveCoupon>,
     previews: Vec<Arc<preview::Grant>>,
+    originals: Vec<Arc<preview::Original>>,
     feature_uses: [Weak<Activity>; Feature::ALL.len()],
 }
 
@@ -346,6 +347,7 @@ impl Core {
                     offline_grant: None,
                     active_coupon: None,
                     previews: Vec::new(),
+                    originals: Vec::new(),
                     feature_uses: Default::default(),
                 }),
             }),
@@ -770,6 +772,9 @@ impl Core {
         state.document = next;
         if replace_session {
             for grant in state.previews.drain(..) {
+                grant.revoke();
+            }
+            for grant in state.originals.drain(..) {
                 grant.revoke();
             }
             state.offline_grant = None;
@@ -1900,6 +1905,9 @@ impl Core {
             state.store.write(&next)?;
             state.document = next;
             for grant in state.previews.drain(..) {
+                grant.revoke();
+            }
+            for grant in state.originals.drain(..) {
                 grant.revoke();
             }
             state.offline_grant = None;

@@ -1,6 +1,6 @@
-Quark Drive Lite 0.6.1 | Windows x64
-独立修改版，非夸克官方产品。2026-12-23 发布。
-源码和构建步骤见 https://github.com/Waser750/QuarkDriveLite/tree/v0.6.1
+Quark Drive Lite 0.7.0 | Windows x64
+独立修改版，非夸克官方产品。2026-12-26 发布。
+源码和构建步骤见 https://github.com/Waser750/QuarkDriveLite/tree/v0.7.0
 
 Copyright © 2026 xiaodianshiuwu 及项目贡献者。
 基于 https://github.com/laihanwen/quark-drive-lite 和 https://github.com/xiaodianshiuwu/quark-drive-lite
@@ -11,3 +11,5 @@ Qrypt 离线助手使用 https://github.com/yinzhenyu-su/qrypt 的公开驱动�
 发布包内的 licenses 目录收录第三方许可和版权声明，原有许可分别适用。
 
 2026-12-23 更新设置页下拉菜单，适配浅色与深色主题，保留原生键盘操作。
+
+2026-12-26 增加网盘内文件预览、分段读取和本地渲染。PDF.js 6.5.438 来自 Mozilla（Apache-2.0），CMaps 和标准字体保留各自授权。详见 licenses/ 和 README.md。

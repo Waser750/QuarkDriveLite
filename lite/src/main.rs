@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod launch;
+mod preview;
 mod window_layout;
 use quark_core::{Core, Error, Result};
 use quark_transfer::TransferManager;
@@ -193,6 +194,20 @@ async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
         return Err(invalid("正在退出"));
     }
     match m {
+        "previewOpen" => {
+            let (token, size) = c.open_original_preview(&p["file"]).await?;
+            if d.closing.load(Ordering::Acquire) {
+                c.close_original_preview(Some(&token));
+                return Err(invalid("正在退出"));
+            }
+            Ok(json!({"token":token,"size":size,"url":format!("http://preview.localhost/{token}")}))
+        }
+        "previewRead" => c.read_original_preview(&p).await,
+        "previewClose" => {
+            let id = p["token"].as_str().ok_or(invalid("预览已关闭"))?;
+            c.close_original_preview(Some(id));
+            Ok(Value::Null)
+        }
         "share.parse" | "share.detail" => c.call(m, p).await,
         "share.token" => {
             let gen = c.session_generation();
@@ -233,6 +248,7 @@ async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
             c.call(m, p).await
         }
         "auth.logout" => {
+            c.close_original_preview(None);
             let _saving = d.submitting.lock().await;
             q.pause_all().await?;
             q.flush_pending().await?;
@@ -346,6 +362,7 @@ fn main() {
     );
     let forwarded = inbox.clone();
     let builder = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("preview", preview::serve)
         .plugin(tauri_plugin_single_instance::init(move |app, args, _| {
             forwarded.push(&args);
             if let Some(w) = app.get_webview_window("main") {
@@ -417,6 +434,7 @@ fn main() {
                 if d.closing.swap(true, Ordering::AcqRel) {
                     return;
                 }
+                d.core.close_original_preview(None);
                 if let Some(memory) = win.try_state::<window_layout::Memory>() {
                     memory.observe(win);
                     if let Err(err) = memory.save() {

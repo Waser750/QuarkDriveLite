@@ -16,6 +16,27 @@
 
 发布包未签名。可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页校验值比对。
 
+## 网盘文件预览
+
+在「我的文件」或搜索结果里点击文件名，或勾选单个文件后点「预览」。用右上角箭头切换当前页的文件，Esc 关闭。需要保存原件时点击「下载」。预览不会新建下载任务，仍会消耗网络流量。
+
+<img src="docs/preview.png" width="820" alt="客户端内的中文 PDF 预览，示例文件。">
+
+| 类型 | 可以查看的内容 |
+| --- | --- |
+| 图片 | JPEG、PNG、GIF、WebP、AVIF、BMP、ICO、SVG 等，可缩放和旋转。另支持部分 TIFF 首图、TGA、8 位 PSD 合成图。 |
+| 音视频 | MP4、WebM、MP3、M4A、WAV、FLAC、OGG 等可拖动进度条。实际播放取决于系统和 WebView2 支持的容器及编码，不进行云端转码。 |
+| PDF | 分段读取，支持翻页、页码跳转、缩放和旋转。使用左右方向键翻页。加密 PDF 请下载后打开。 |
+| 办公文件 | DOCX、XLSX、PPTX、ODT、ODS、ODP 和部分 DOC、XLS、PPT。提取正文、表格或幻灯片文字，可能省略图片、样式和批注。数值按原始值显示，不计算公式，不运行宏。 |
+| 电子书和漫画 | EPUB 按章节阅读，CBZ 按图片翻页。 |
+| 文本、代码、字幕 | 支持 UTF-8、GB18030、Big5、UTF-16 等编码。Markdown 提供简易排版，JSON 可格式化，CSV 和 TSV 可切换表格和原文。HTML 和脚本以原文显示。 |
+| 压缩包 | ZIP、JAR、APK 等 ZIP 类文件及 TAR、TGZ、RAR 4/5 可查看目录。普通 GZ 仅显示首个成员信息。加密目录、分卷和部分压缩方法不支持。 |
+| 字体及其他 | TTF、OTF、WOFF、WOFF2 可输入样张并调节字号。无法识别的二进制文件显示开头的十六进制数据。 |
+
+使用最新版 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。客户端从网盘按需读取原文件，在本机解析，不会把文件提交给第三方预览服务。部分格式需读取整个文件。视频跳转、文档翻页和重试可能重新请求数据。关闭窗口或切换文件后旧预览会失效。
+
+为控制资源用量，文本最多读取前 2 MiB，图片与旧 Office 文件最多 32 MiB，字体最多 16 MiB，PDF 最多 512 MiB。TIFF、TGA、PSD 另限 1200 万像素。现代 Office 和电子书单个解压部件最多 8 MiB。超长表格和大型压缩目录可能只显示一部分。复杂排版、缺少字体或特殊编码可能影响显示，请保留原件。
+
 ## 文件与分享
 
 - 在「我的文件」里新建文件夹、搜索、批量移动文件或上传下载。支持 Ctrl+F 搜索、F2 重命名、F5 刷新。
@@ -44,6 +65,8 @@ Copy-Item lite/target/release/quark-lite.exe QuarkDriveLite.exe
 
 ## 来源与许可
 
-基于 [laihanwen/quark-drive-lite](https://github.com/laihanwen/quark-drive-lite/tree/92cbe903142bd396d1274555ee621c57ffd1de8d) 及原上游 [xiaodianshiuwu/quark-drive-lite](https://github.com/xiaodianshiuwu/quark-drive-lite)。2026-12-23 发布此修改版，包含精简桌面界面、智能选路、分享转存、磁链助手、深色模式与窗口记忆。
+基于 [laihanwen/quark-drive-lite](https://github.com/laihanwen/quark-drive-lite/tree/92cbe903142bd396d1274555ee621c57ffd1de8d) 及原上游 [xiaodianshiuwu/quark-drive-lite](https://github.com/xiaodianshiuwu/quark-drive-lite)。2026-12-26 更新此修改版，包含精简桌面界面、智能选路、分享转存、磁链助手、深色模式与窗口记忆。
 
 应用采用 [AGPL-3.0-only](LICENSE)。修改版 [libquarkpan](vendor/libquarkpan/) 保留 [GPL-3.0-only](vendor/libquarkpan/LICENSE)，Qrypt 保留 [MIT](offline-helper/Qrypt-LICENSE.txt)。[上游许可说明](LICENSING.md) 和 [上游依赖记录](THIRD_PARTY_LICENSES.md) 描述原项目，本仓库仅保留桌面客户端相关部分。实际 Rust 版本见 [锁文件](lite/Cargo.lock)，附加许可见 [licenses](licenses)。
+
+预览使用 [Mozilla PDF.js 6.5.438](https://www.npmjs.com/package/pdfjs-dist/v/6.5.438)（Apache-2.0）。本地 UI 目录的 pdf.js 和 pdf.worker.js 来自该发行包的 build/*.min.mjs，pdfmaps.js 将 cmaps 和 standard_fonts 中的二进制资源按文件名封装为 Base64。相关授权见 [PDF.js](licenses/PDFjs-LICENSE.txt)、[Adobe CMaps](licenses/Adobe-CMaps-LICENSE.txt)、[Foxit](licenses/Foxit-LICENSE.txt) 和 [Liberation](licenses/Liberation-LICENSE.txt)。

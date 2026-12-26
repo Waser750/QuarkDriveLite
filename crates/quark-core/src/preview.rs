@@ -1,5 +1,8 @@
 //! In-process, revocable byte-range access to the signed-in user's own files.
 //! Only a random handle leaves Rust. No disk cache, listening socket or transfer job.
+mod original;
+pub(crate) use original::Original;
+
 use super::{features::Feature, Core, Error, Result};
 use reqwest::{header, Url};
 use serde_json::{json, Value};
@@ -128,7 +131,17 @@ fn range(header: Option<&str>, size: u64, cap: u64) -> Option<(u64, u64)> {
     let (start, end) = match header {
         None => (0, last),
         Some(s) => {
-            let (a, b) = s.trim().strip_prefix("bytes=")?.split_once('-')?;
+            if s.len() > 128 {
+                return None;
+            }
+            let (unit, spec) = s.trim().split_once('=')?;
+            if !unit.eq_ignore_ascii_case("bytes") {
+                return None;
+            }
+            let (a, b) = spec.split_once('-')?;
+            if !a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) {
+                return None;
+            }
             if a.is_empty() {
                 let n = b.parse::<u64>().ok()?;
                 (size.saturating_sub(n), last)
@@ -728,9 +741,15 @@ mod tests {
         assert_eq!(range(Some("bytes=0-1"), 90, 10), Some((0, 1)));
         assert_eq!(range(Some("bytes=70-"), 90, 10), Some((70, 79)));
         assert_eq!(range(Some("bytes=-8"), 90, 10), Some((82, 89)));
+        assert_eq!(range(Some("BYTES=20-"), 90, 10), Some((20, 29)));
+        assert_eq!(range(Some("bytes=0-"), 0, 0), None);
+        assert_eq!(range(Some("bytes=-200"), 90, 10), Some((0, 9)));
         assert_eq!(range(Some("bytes=89-999"), 90, 10), Some((89, 89)));
         for h in [
             "bytes=3-1",
+            "bytes=+1-2",
+            "bytes=1-+2",
+            "bytes=18446744073709551616-",
             "bytes=90-",
             "bytes=0-1,3-9",
             "bytes=-0",
