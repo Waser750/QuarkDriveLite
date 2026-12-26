@@ -1,6 +1,6 @@
-Quark Drive Lite 0.7.0 | Windows x64
+Quark Drive Lite 0.7.1 | Windows x64
 独立修改版，非夸克官方产品。2026-12-26 发布。
-源码和构建步骤见 https://github.com/Waser750/QuarkDriveLite/tree/v0.7.0
+源码和构建步骤见 https://github.com/Waser750/QuarkDriveLite/tree/v0.7.1
 
 Copyright © 2026 xiaodianshiuwu 及项目贡献者。
 基于 https://github.com/laihanwen/quark-drive-lite 和 https://github.com/xiaodianshiuwu/quark-drive-lite

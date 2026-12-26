@@ -145,26 +145,53 @@ impl<'a> Scan<'a> {
         }
         Ok(())
     }
+    fn file_total(&mut self) -> Check<u64> {
+        if self.head()? != b'l' || self.b.get(self.i + 1) != Some(&b'd') {
+            return Err(BAD);
+        }
+        self.i += 1;
+        let mut total = 0u64;
+        while self.head()? != b'e' {
+            if self.head()? != b'd' { return Err(BAD); }
+            self.left = self.left.checked_sub(1).ok_or(BAD)?;
+            self.i += 1;
+            let mut length = None;
+            while self.head()? != b'e' {
+                if self.bytes()? == b"length" {
+                    if length.replace(self.number()?).is_some() { return Err(BAD); }
+                } else {
+                    self.skip(2)?;
+                }
+            }
+            self.i += 1;
+            total = total.checked_add(length.ok_or(BAD)?).ok_or(BAD)?;
+        }
+        self.i += 1;
+        Ok(total)
+    }
     fn info(&mut self) -> Check<([u8; 20], bool)> {
         let start = self.i;
         if self.head()? != b'd' {
             return Err(BAD);
         }
         self.i += 1;
-        let (mut name, mut pieces, mut length, mut files, mut piece_len, mut private, mut v2) =
-            (false, false, false, false, false, false, false);
+        let (mut name, mut private, mut v2) = (false, false, false);
+        let (mut pieces, mut total, mut piece_len) = (None, None, None);
         while self.head()? != b'e' {
             match self.bytes()? {
                 b"name" => name = !self.bytes()?.is_empty(),
-                b"pieces" => pieces = self.bytes()?.len() % 20 == 0,
-                b"piece length" => piece_len = self.number()? > 0,
+                b"pieces" => {
+                    let n = self.bytes()?.len();
+                    if n % 20 != 0 || pieces.replace((n / 20) as u64).is_some() { return Err(BAD); }
+                }
+                b"piece length" => {
+                    if piece_len.replace(self.number()?).is_some() { return Err(BAD); }
+                }
                 b"length" => {
-                    self.number()?;
-                    length = true
+                    if total.replace(self.number()?).is_some() { return Err(BAD); }
                 }
                 b"files" => {
-                    files = self.head()? == b'l' && self.b.get(self.i + 1) == Some(&b'd');
-                    self.skip(0)?
+                    if total.replace(self.file_total()?).is_some() { return Err(BAD); }
                 }
                 b"private" => private |= self.number()? != 0,
                 b"meta version" => v2 = self.number()? == 2,
@@ -172,10 +199,12 @@ impl<'a> Scan<'a> {
             }
         }
         self.i += 1;
-        if v2 && !pieces {
+        if v2 && pieces.is_none() {
             return Err(V2);
         }
-        if !name || !pieces || !piece_len || length == files {
+        let size = total.ok_or(BAD)?;
+        let per_piece = piece_len.filter(|n| *n > 0).ok_or(BAD)?;
+        if !name || pieces != Some(size.div_ceil(per_piece)) {
             return Err(BAD);
         }
         Ok((Sha1::digest(&self.b[start..self.i]).into(), private))
@@ -290,5 +319,38 @@ mod tests {
         assert!(inbox.take().is_null());
         assert!(torrent(r"\\example.org\foo.torrent").is_err());
         assert!(torrent(r"C:\temp\test:secret.torrent").is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "length_cases.rs"]
+mod length_cases;
+
+#[cfg(test)]
+mod consistency {
+    use super::parse;
+    fn fixture(size: &str, hashes: usize) -> Vec<u8> {
+        format!("d4:infod{size}4:name1:x12:piece lengthi4e6:pieces{}:{}ee",
+                hashes*20,"z".repeat(hashes*20)).into_bytes()
+    }
+    #[test]
+    fn fixed_size_pieces() {
+        assert!(parse(&fixture("6:lengthi5e",2)).is_ok());
+        assert!(parse(&fixture("6:lengthi5e",1)).is_err());
+        assert!(parse(&fixture("6:lengthi1e",0)).is_err());
+        assert!(parse(&fixture("6:lengthi4e",2)).is_err());
+    }
+    #[test]
+    fn multi_file_pieces_cover_the_concatenation() {
+        let two="5:filesld6:lengthi3eed6:lengthi2eee";
+        assert!(parse(&fixture(two,2)).is_ok());
+        assert!(parse(&fixture(two,1)).is_err());
+        assert!(parse(&fixture("5:filesld6:lengthi3eei1ee",1)).is_err());
+        assert!(parse(&fixture("5:filesld6:lengthi18446744073709551615eed6:lengthi1eee",1)).is_err());
+    }
+    #[test]
+    fn ambiguous_lengths_are_rejected() {
+        assert!(parse(&fixture("6:lengthi1e6:lengthi2e",1)).is_err());
+        assert!(parse(&fixture("5:filesld6:lengthi1e6:lengthi2eee",1)).is_err());
     }
 }

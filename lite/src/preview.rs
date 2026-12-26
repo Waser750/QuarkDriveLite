@@ -1,6 +1,6 @@
 //! WebView2 rewrites http://preview.localhost/<token> to a custom scheme.
 //! No TCP listener is opened, and non-media content is only available via IPC.
-use super::{Drive, Ordering};
+use super::Drive;
 use quark_core::preview::Part;
 use tauri::{
     http::{header, Method, Request, Response},
@@ -48,7 +48,7 @@ fn media_request(req: &Request<Vec<u8>>) -> Result<(&str, Option<&str>, bool), u
 
 pub fn serve(ctx: UriSchemeContext<'_, Wry>, req: Request<Vec<u8>>, send: UriSchemeResponder) {
     let core = ctx.app_handle().try_state::<Drive>()
-        .filter(|state| ctx.webview_label() == "main" && !state.closing.load(Ordering::Acquire))
+        .filter(|_| ctx.webview_label() == "main")
         .map(|state| state.core.clone());
     let Some(core) = core else {
         send.respond(response(Part::error(404)));

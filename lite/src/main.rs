@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod launch;
+mod preferences;
 mod preview;
 mod window_layout;
 use quark_core::{Core, Error, Result};
@@ -8,17 +9,93 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tauri::Manager;
 
 struct Drive {
+    admission: Admission,
+    directory: preferences::DirectoryChoice,
     submitting: tokio::sync::Mutex<()>,
     inbox: std::sync::Arc<launch::Inbox>,
     core: Core,
     queue: TransferManager,
     closing: AtomicBool,
     _lock: fs::File,
+}
+
+// A picker or scan does not hold the lock. Only operations that have
+// already entered the queue are allowed to finish during a close attempt.
+#[derive(Default)]
+struct Admission {
+    generation: AtomicU64,
+    writers: tokio::sync::RwLock<()>,
+}
+
+impl Admission {
+    fn ticket(&self) -> Result<u64> {
+        let _guard = self.writers.try_read().map_err(|_| invalid("正在退出"))?;
+        Ok(self.generation.load(Ordering::Acquire))
+    }
+
+    fn enter(&self, ticket: u64, closing: &AtomicBool) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.writers.try_read().map_err(|_| invalid("正在退出"))?;
+        if closing.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) != ticket {
+            return Err(invalid("已取消退出前准备的操作，请重新选择"));
+        }
+        Ok(guard)
+    }
+
+    fn freeze(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        // A busy queue defers shutdown, but must still retire old preparations.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.writers.try_write().ok()
+    }
+}
+
+#[test]
+fn deferred_shutdown_retires_other_pending_requests() {
+    let admission = Admission::default();
+    let closing = AtomicBool::new(false);
+    let old = admission.ticket().unwrap();
+    let writing = admission.enter(old, &closing).unwrap();
+    closing.store(true, Ordering::Release);
+    assert!(admission.freeze().is_none());
+    closing.store(false, Ordering::Release);
+    drop(writing);
+    assert!(admission.enter(old, &closing).is_err());
+    let next = admission.ticket().unwrap();
+    assert!(admission.enter(next, &closing).is_ok());
+}
+
+#[test]
+fn late_work_cannot_cross_shutdown_and_return() {
+    let admission = Admission::default();
+    let closing = AtomicBool::new(false);
+    let ticket = admission.ticket().unwrap();
+    closing.store(true, Ordering::Release);
+    assert!(admission.enter(ticket, &closing).is_err());
+    let freeze = admission.freeze().unwrap();
+    assert!(admission.ticket().is_err());
+    drop(freeze);
+    closing.store(false, Ordering::Release);
+    assert!(admission.enter(ticket, &closing).is_err());
+    let next = admission.ticket().unwrap();
+    assert!(admission.enter(next, &closing).is_ok());
+}
+
+#[test]
+fn admission_and_final_flush_do_not_overlap() {
+    let admission = Admission::default();
+    let closing = AtomicBool::new(false);
+    let ticket = admission.ticket().unwrap();
+    let uploading = admission.enter(ticket, &closing).unwrap();
+    let downloading = admission.enter(ticket, &closing).unwrap();
+    assert!(admission.freeze().is_none());
+    drop(uploading);
+    assert!(admission.freeze().is_none());
+    drop(downloading);
+    assert!(admission.freeze().is_some());
 }
 fn invalid(s: &str) -> Error {
     Error::new("INVALID_ARG", s)
@@ -82,7 +159,7 @@ fn tasks(q: &TransferManager) -> Value {
     }
     v
 }
-async fn download(d: &Drive, p: &Value) -> Result<Value> {
+async fn download(d: &Drive, p: &Value, ticket: u64) -> Result<Value> {
     let gen = d.core.session_generation();
     if let Some(expected) = p["_expectedSessionGeneration"].as_u64() {
         d.core.ensure_session(expected)?;
@@ -109,6 +186,9 @@ async fn download(d: &Drive, p: &Value) -> Result<Value> {
                 return Err(invalid("文件过多或层级过深，请分批下载"));
             }
             if f["dir"] == true {
+                if d.admission.ticket()? != ticket || d.closing.load(Ordering::Acquire) {
+                    return Err(invalid("已取消退出前的目录扫描，请重新选择"));
+                }
                 let list = d
                     .core
                     .call(
@@ -142,6 +222,7 @@ async fn download(d: &Drive, p: &Value) -> Result<Value> {
             .map(|(v, _)| v[key].clone())
             .collect::<Vec<_>>()
     };
+    let _writing = d.admission.enter(ticket, &d.closing)?;
     d.queue.call("transfer.download",json!({"fids":vals("fid"),"names":vals("name"),"sizes":vals("size"),"relDirs":files.iter().map(|(_,dir)|dir).collect::<Vec<_>>(),"_expectedSessionGeneration":gen})).await
 }
 
@@ -190,23 +271,29 @@ async fn import_share(d: &Drive, p: Value) -> Result<Value> {
 async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
     let c = &d.core;
     let q = &d.queue;
+    // Existing previews are read-only. Interrupting a seek while the user is
+    // deciding whether to return would tear down playback even if they stay.
+    match m {
+        "previewRead" => return c.read_original_preview(&p).await,
+        "previewClose" => {
+            let id = p["token"].as_str().ok_or(invalid("预览已关闭"))?;
+            c.close_original_preview(Some(id));
+            return Ok(Value::Null);
+        }
+        _ => {}
+    }
+    let ticket = d.admission.ticket()?;
     if d.closing.load(Ordering::Acquire) {
         return Err(invalid("正在退出"));
     }
     match m {
         "previewOpen" => {
             let (token, size) = c.open_original_preview(&p["file"]).await?;
-            if d.closing.load(Ordering::Acquire) {
+            if d.closing.load(Ordering::Acquire) || d.admission.ticket().ok() != Some(ticket) {
                 c.close_original_preview(Some(&token));
                 return Err(invalid("正在退出"));
             }
             Ok(json!({"token":token,"size":size,"url":format!("http://preview.localhost/{token}")}))
-        }
-        "previewRead" => c.read_original_preview(&p).await,
-        "previewClose" => {
-            let id = p["token"].as_str().ok_or(invalid("预览已关闭"))?;
-            c.close_original_preview(Some(id));
-            Ok(Value::Null)
         }
         "share.parse" | "share.detail" => c.call(m, p).await,
         "share.token" => {
@@ -257,7 +344,7 @@ async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
         "prefs" => Ok(prefs(c)),
         "settings" => {
             let before = prefs(c);
-            c.call("settings.set",json!({"theme":p["theme"],"downloadSegments":p["downloadSegments"],"smartDirect":p["smartDirect"],"downloadConcurrency":p["downloadConcurrency"].as_u64().unwrap_or(2).clamp(1,5)})).await?;
+            d.directory.save(c, &p).await?;
             if before["smartDirect"] != prefs(c)["smartDirect"] {
                 apply_route(c);
                 q.notify_network_changed()
@@ -265,15 +352,10 @@ async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
             Ok(prefs(c))
         }
         "pickDir" => {
-            let dir = rfd::AsyncFileDialog::new()
+            let picker = rfd::AsyncFileDialog::new()
                 .set_title("选择下载位置")
-                .pick_folder()
-                .await;
-            if let Some(dir) = dir {
-                c.call("settings.set", json!({"downloadDir":dir.path()}))
-                    .await?;
-            }
-            Ok(prefs(c))
+                .pick_folder();
+            d.directory.pick(picker).await
         }
         "openDir" => {
             let path = if let Some(id) = p["id"].as_str() {
@@ -310,12 +392,14 @@ async fn dispatch(d: &Drive, m: &str, p: Value) -> Result<Value> {
             let Some(files) = files else {
                 return Ok(Value::Null);
             };
+            let _writing = d.admission.enter(ticket, &d.closing)?;
             q.call("transfer.upload",json!({"localPaths":files.iter().map(|f|f.path()).collect::<Vec<_>>(),"pdirFid":p["pdirFid"],"_expectedSessionGeneration":gen})).await
         }
-        "download" => download(d, &p).await,
+        "download" => download(d, &p, ticket).await,
         "tasks" => Ok(tasks(q)),
         "transfer.pause" | "transfer.cancel" | "transfer.resume" | "transfer.retry"
         | "transfer.clear" => {
+            let _writing = d.admission.enter(ticket, &d.closing)?;
             if !tasks(q)
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x["id"] == p["id"]))
@@ -351,6 +435,48 @@ async fn drive(
         title_bar_theme(&window, &result["theme"]);
     }
     Ok(result)
+}
+
+// Both steps matter even when pause itself reports a persistence error.
+async fn shutdown_code(
+    queue: &TransferManager,
+    closing: &AtomicBool,
+    confirm_discard: impl std::future::Future<Output = bool>,
+) -> Option<i32> {
+    let paused = queue.pause_all().await;
+    let saved = queue.flush_pending().await;
+    if paused.is_ok() && saved.is_ok() {
+        return Some(0);
+    }
+    if confirm_discard.await {
+        return Some(1);
+    }
+    closing.store(false, Ordering::Release);
+    None
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn queue_flush_error_must_not_mean_success() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(format!("flush-test-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&root).unwrap();
+    let file = root.join("transfer-tasks.json");
+    fs::write(&file, b"[]").unwrap();
+    let queue = TransferManager::open(Core::open_no_proxy(&root).unwrap()).unwrap();
+    let closing = AtomicBool::new(true);
+    let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+    assert!(queue.flush_pending().await.is_err());
+    assert_eq!(shutdown_code(&queue, &closing, async { false }).await, None);
+    assert!(!closing.swap(true, Ordering::AcqRel));
+    assert_eq!(shutdown_code(&queue, &closing, async { true }).await, Some(1));
+    assert!(closing.load(Ordering::Acquire));
+    drop(locked);
+    assert_eq!(shutdown_code(&queue, &closing, async { panic!("unexpected warning") }).await, Some(0));
+    assert_eq!(fs::read(&file).unwrap(), b"[]");
+    drop(queue);
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn main() {
@@ -407,6 +533,8 @@ fn main() {
                 }
             });
             app.manage(Drive {
+                admission: Admission::default(),
+                directory: preferences::DirectoryChoice::default(),
                 submitting: tokio::sync::Mutex::new(()),
                 inbox,
                 core,
@@ -434,7 +562,6 @@ fn main() {
                 if d.closing.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                d.core.close_original_preview(None);
                 if let Some(memory) = win.try_state::<window_layout::Memory>() {
                     memory.observe(win);
                     if let Err(err) = memory.save() {
@@ -445,9 +572,29 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     let d = handle.state::<Drive>();
                     let _saving = d.submitting.lock().await;
-                    let _ = d.queue.pause_all().await;
-                    let _ = d.queue.flush_pending().await;
-                    handle.exit(0);
+                    // A queue mutation already entered the manager. Keep the app
+                    // open instead of racing its write or waiting indefinitely.
+                    let Some(_frozen) = d.admission.freeze() else {
+                        rfd::AsyncMessageDialog::new()
+                            .set_title("任务仍在更新")
+                            .set_description("正在添加或更新传输任务，本次未退出。请稍后再关闭窗口。")
+                            .show().await;
+                        d.closing.store(false, Ordering::Release);
+                        return;
+                    };
+                    let confirm = async {
+                        let result = rfd::AsyncMessageDialog::new()
+                            .set_level(rfd::MessageLevel::Warning)
+                            .set_title("传输进度可能未保存")
+                            .set_description("暂停任务或写入进度失败。要返回程序检查磁盘空间和权限吗？\n选“是”或“取消”返回，选“否”仍然退出，可能丢失未保存的进度。")
+                            .set_buttons(rfd::MessageButtons::YesNoCancel)
+                            .show().await;
+                        matches!(result, rfd::MessageDialogResult::No)
+                    };
+                    if let Some(code) = shutdown_code(&d.queue, &d.closing, confirm).await {
+                        d.core.close_original_preview(None);
+                        handle.exit(code);
+                    }
                 });
             }
         });

@@ -1,6 +1,6 @@
 {
   "productName": "Quark Drive Lite",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "identifier": "local.quark-drive-lite.pure",
   "build": {
     "frontendDist": "ui"

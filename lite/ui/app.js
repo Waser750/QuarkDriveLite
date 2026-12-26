@@ -189,12 +189,21 @@ function preferences(){
  const seg=select(['自动','1 片','2 片','3 片','4 片'],prefs.downloadSegments);
  const count=select(['1 个','2 个','3 个','4 个','5 个'],prefs.downloadConcurrency-1);
  const path=el('p','',prefs.downloadDir);
- modal('设置',line('外观',themes),line('下载位置',btn('更改',async()=>{const picked=await call('pickDir');prefs.downloadDir=picked.downloadDir;path.textContent=prefs.downloadDir},'text')),path,
+ let downloadDir;
+ const id=modal('设置',line('外观',themes),line('下载位置',btn('更改',async()=>{
+  if(locked)return;
+  save.disabled=true;
+  try{
+   const picked=await call('pickDir');
+   if(id===modalId&&picked?.downloadDir){downloadDir=picked.downloadDir;path.textContent=downloadDir}
+  }catch(err){if(id===modalId)throw err}
+  finally{if(id===modalId)save.disabled=false}
+ },'text')),path,
   line('网络模式',route),routeTip,
   line('单文件分片',seg),line('同时下载的文件数',count),
   el('p','','下载设置对新任务生效。关闭窗口会暂停传输，下次打开可在传输记录中继续。'));
- actions('保存',async()=>{
-  prefs=await call('settings',{theme:themes.querySelector(':checked').value,smartDirect:route.value==='0',downloadConcurrency:+count.value+1,downloadSegments:+seg.value});
+ const save=actions('保存',async()=>{
+  prefs=await call('settings',{downloadDir,theme:themes.querySelector(':checked').value,smartDirect:route.value==='0',downloadConcurrency:+count.value+1,downloadSegments:+seg.value});
   if(view==='transfers')transferBar();toast('设置已保存');
  });
 }
